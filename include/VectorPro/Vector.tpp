@@ -188,14 +188,13 @@ Vector<T, Allocator, GrowthNum, GrowthDen, EnableEvents>::operator=(const Vector
     } else {
         // Not enough capacity — fall back to copy-and-swap for the strong guarantee.
         // tmp's allocator must itself respect propagate_on_container_copy_assignment:
-        // only adopt other's allocator (via select_on_container_copy_construction)
-        // when propagation is permitted; otherwise keep using our own, so that
-        // after the swap, *this still owns the allocator it started with.
+        // when propagation is permitted, adopt a plain copy of other's allocator (the
+        // standard's rule for a = t; select_on_container_copy_construction applies to
+        // copy construction only and may return a different allocator); otherwise keep
+        // using our own, so that after the swap *this still owns the allocator it
+        // started with.
         Vector tmp;
-        tmp.alloc_ = kPropagate
-                         ? std::allocator_traits<Allocator>::select_on_container_copy_construction(
-                               other.alloc_)
-                         : alloc_;
+        tmp.alloc_ = kPropagate ? other.alloc_ : alloc_;
         tmp.copyBufferFrom(other);
         swap(tmp);
     }

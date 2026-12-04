@@ -8,6 +8,8 @@
 // Covers:
 // - select_on_container_copy_construction copies the source's allocator
 // - copy assignment never propagates the allocator (POCCA = false)
+// - copy assignment with POCCA = true adopts a plain copy of the source's
+//   allocator, not select_on_container_copy_construction() of it
 // - move assignment steals the buffer when allocators compare equal,
 //   even though propagation is disabled
 // - move assignment falls back to per-element moves under the target's
@@ -71,6 +73,46 @@ template <typename T> struct TaggedAllocator {
     }
 };
 
+// An allocator that propagates on copy assignment and whose
+// select_on_container_copy_construction() deliberately returns a *different*
+// allocator (tag + 100), so the two rules can be told apart.
+template <typename T> struct PropagatingAllocator {
+    using value_type = T;
+    using propagate_on_container_copy_assignment = std::true_type;
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::false_type;
+
+    int tag;
+
+    explicit PropagatingAllocator(int t = 0) noexcept : tag(t) {}
+
+    template <typename U>
+    PropagatingAllocator(const PropagatingAllocator<U>& other) noexcept : tag(other.tag) {}
+
+    PropagatingAllocator select_on_container_copy_construction() const {
+        return PropagatingAllocator(tag + 100);
+    }
+
+    T* allocate(std::size_t n) {
+        ++AllocStats::allocations[tag];
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+    }
+
+    void deallocate(T* p, std::size_t) noexcept {
+        ++AllocStats::deallocations[tag];
+        ::operator delete(p);
+    }
+
+    friend bool operator==(const PropagatingAllocator& a, const PropagatingAllocator& b) noexcept {
+        return a.tag == b.tag;
+    }
+
+    friend bool operator!=(const PropagatingAllocator& a, const PropagatingAllocator& b) noexcept {
+        return !(a == b);
+    }
+};
+
 } // namespace
 
 // Verifies that copy-constructing a vector selects an allocator equivalent
@@ -117,6 +159,51 @@ TEST(AllocatorPropagation, CopyAssignmentDoesNotPropagate) {
     // tag (1), never under the source's tag (2).
     EXPECT_GT(AllocStats::allocations[1], allocationsUnderTag1Before);
     EXPECT_EQ(target.size(), source.size());
+}
+
+// With POCCA = true the target adopts a plain copy of the source's allocator
+// on copy assignment. select_on_container_copy_construction() returns a
+// different tag here, so using it (as copy construction does) would be a bug:
+// the next allocation would land under tag 102 instead of 2.
+TEST(AllocatorPropagation, CopyAssignmentPropagatesPlainCopy) {
+    reset_alloc_stats();
+
+    Vector<int, PropagatingAllocator<int>> target(PropagatingAllocator<int>(1));
+    target.push_back(0);
+
+    Vector<int, PropagatingAllocator<int>> source(PropagatingAllocator<int>(2));
+    for (int i = 0; i < 20; ++i)
+        source.push_back(i); // forces the copy-and-swap path
+
+    target = source;
+
+    EXPECT_EQ(target.size(), source.size());
+    EXPECT_EQ(AllocStats::allocations[102], 0);
+
+    reset_alloc_stats();
+    target.reserve(target.capacity() + 10);
+    EXPECT_GT(AllocStats::allocations[2], 0);
+    EXPECT_EQ(AllocStats::allocations[1], 0);
+    EXPECT_EQ(AllocStats::allocations[102], 0);
+}
+
+// When the two allocators already compare equal, the allocator must not change.
+TEST(AllocatorPropagation, CopyAssignmentEqualAllocatorsKeepsAllocator) {
+    reset_alloc_stats();
+
+    Vector<int, PropagatingAllocator<int>> target(PropagatingAllocator<int>(4));
+    target.push_back(0);
+
+    Vector<int, PropagatingAllocator<int>> source(PropagatingAllocator<int>(4));
+    for (int i = 0; i < 20; ++i)
+        source.push_back(i);
+
+    target = source;
+
+    reset_alloc_stats();
+    target.reserve(target.capacity() + 10);
+    EXPECT_GT(AllocStats::allocations[4], 0);
+    EXPECT_EQ(AllocStats::allocations[104], 0);
 }
 
 // Verifies move assignment steals the source's buffer outright (no new
